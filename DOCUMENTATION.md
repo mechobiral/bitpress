@@ -1,6 +1,6 @@
 # Bitpress Documentation
 
-Reference for [`include/bitpress/bitpress.hpp`](include/bitpress/bitpress.hpp) and [`CMakeLists.txt`](CMakeLists.txt) (`v0.1.0`).
+Reference for [`bitpress.hpp`](bitpress.hpp) (`v0.1.0`).
 
 ## Contents
 
@@ -12,7 +12,6 @@ Reference for [`include/bitpress/bitpress.hpp`](include/bitpress/bitpress.hpp) a
 6. [Buffer Sizing](#buffer-sizing)
 7. [Edge Cases & Safety](#edge-cases--safety)
 8. [Portability](#portability)
-9. [Running the Examples](#running-the-examples)
 
 ---
 
@@ -30,27 +29,10 @@ It only includes `<cstddef>` and `<cstdint>`, does no heap allocation, and uses 
 
 ## Setup
 
-### CMake
-
-[`CMakeLists.txt`](CMakeLists.txt) requires CMake 3.16+ and C++17, and defines:
-
-- `bitpress`: an `INTERFACE` library exposing `include/`
-- `BITPRESS_BUILD_EXAMPLES` (default `ON`): builds `bitpress_demo` and the three programs in `examples/`
-
-```cmake
-set(BITPRESS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-add_subdirectory(path/to/bitpress)
-target_link_libraries(my_app PRIVATE bitpress)
-```
-
-`CMakeLists.txt` does not define `install()` rules yet, so use `add_subdirectory` or copy the header directly.
-
-### Single Header
-
-Copy [`include/bitpress/bitpress.hpp`](include/bitpress/bitpress.hpp) into your include path and compile with C++17:
+Copy [`bitpress.hpp`](bitpress.hpp) into your project (or include path) and compile with C++17:
 
 ```bash
-c++ -std=c++17 -O2 -Iinclude src/main.cpp -o bitpress_demo
+c++ -std=c++17 -O2 main.cpp -o app
 ```
 
 ---
@@ -161,7 +143,7 @@ Bytes 1..P : k deltas packed MSB-first at w bits each, P = ceil(k * w / 8)
 
 ## Walkthrough Example
 
-Input from [`src/main.cpp`](src/main.cpp): `{100, 86, 0, 101}` (`4` samples, `8` raw bytes).
+Input: `{100, 86, 0, 101}` (`4` samples, `8` raw bytes).
 
 1. **Header (`6` bytes):**
    - Count `4`: `00 00 00 04`
@@ -183,7 +165,7 @@ Input from [`src/main.cpp`](src/main.cpp): `{100, 86, 0, 101}` (`4` samples, `8`
    count     anchor  w   payload
 ```
 
-For only 4 samples with big jumps, the 6-byte header + 1-byte chunk width make the output 2 bytes bigger than raw. With longer, smoother streams (like `basic_roundtrip` and `sensor_telemetry`), it shrinks noticeably.
+For only 4 samples with big jumps, the 6-byte header + 1-byte chunk width make the output 2 bytes bigger than raw. With longer, smoother streams, it shrinks noticeably.
 
 ---
 
@@ -224,7 +206,46 @@ With `C = BITPRESS_CHUNK_SIZE` (default `8`), `D = N - 1` deltas, `F = D / C` fu
 
 - **No null checks or output capacity checks:** Callers must pass valid pointers and buffers large enough for `encode` and `decode`.
 - **Partial writes on error:** If `decode` hits truncation partway through and returns `0`, earlier slots in `output` may already be written. Ignore `output` when `decode` returns `0`.
-- **Untrusted input:** `decode` does not reject `max_bit_width > 32`, where `1U << max_bit_width` is undefined behavior. Before decoding untrusted bytes, check the header count, confirm every chunk has `width <= 17`, and verify the byte length matches. [`examples/edge_cases_and_safety.cpp`](examples/edge_cases_and_safety.cpp) shows a small helper that does this.
+- **Untrusted input:** `decode` does not reject `max_bit_width > 32`, where `1U << max_bit_width` is undefined behavior. Before decoding untrusted bytes, check the header count, confirm every chunk has `width <= 17`, and verify the byte length matches:
+
+  ```cpp
+  bool peek_sample_count(const uint8_t* data, std::size_t size, uint32_t& out_count) {
+    if (data == nullptr || size < 6) {
+      return false;
+    }
+    out_count = (static_cast<uint32_t>(data[0]) << 24) |
+                (static_cast<uint32_t>(data[1]) << 16) |
+                (static_cast<uint32_t>(data[2]) << 8) |
+                static_cast<uint32_t>(data[3]);
+    return out_count > 0;
+  }
+
+  bool validate_frame(const uint8_t* data, std::size_t size, std::size_t max_samples) {
+    uint32_t count = 0;
+    if (!peek_sample_count(data, size, count) || count > max_samples) {
+      return false;
+    }
+    std::size_t pos = 6;
+    for (std::size_t i = 1; i < count; i += BITPRESS_CHUNK_SIZE) {
+      if (pos >= size) {
+        return false;
+      }
+      const uint8_t width = data[pos++];
+      if (width > 17) {
+        return false;
+      }
+      const std::size_t chunk_samples =
+          (i + BITPRESS_CHUNK_SIZE <= count) ? BITPRESS_CHUNK_SIZE : (count - i);
+      const std::size_t payload_bytes =
+          (chunk_samples * static_cast<std::size_t>(width) + 7) / 8;
+      if (payload_bytes > size - pos) {
+        return false;
+      }
+      pos += payload_bytes;
+    }
+    return pos == size;
+  }
+  ```
 - **Trailing bytes:** `decode` stops once `sample_count` samples are read and ignores any extra bytes after that.
 - **Count truncation:** `encode` only stores the lower 32 bits of `input_size`.
 
@@ -236,24 +257,3 @@ With `C = BITPRESS_CHUNK_SIZE` (default `8`), `D = N - 1` deltas, `F = D / C` fu
 - **Signed shift in `zigzag_encode`:** Relies on arithmetic right shift for `n >> 31`, which is standard on GCC, Clang, and MSVC. Note also that `n << 1` on a negative `int32_t` is technically UB in C++17 (though GCC/Clang/MSVC handle it as two's-complement shift).
 - **Endianness:** Reads and writes bytes with explicit shifts, so the encoded format doesn't depend on host endianness.
 - **Header comment:** Line 53 has a minor typo in the closing `#endif` comment (`__GNUCC__`); it does not affect compilation.
-
----
-
-## Running the Examples
-
-```bash
-cmake -S . -B build
-cmake --build build
-
-./build/bitpress_demo
-./build/basic_roundtrip
-./build/sensor_telemetry
-./build/edge_cases_and_safety
-```
-
-Each example checks round-trip equality explicitly (not with `assert()`) and exits `0` on success or `1` on failure.
-
-- [`src/main.cpp`](src/main.cpp): 4-sample walkthrough (`8 B -> 10 B`).
-- [`examples/basic_roundtrip.cpp`](examples/basic_roundtrip.cpp): 16-sample gradual wave (`32 B -> 13 B`, `2.46x`).
-- [`examples/sensor_telemetry.cpp`](examples/sensor_telemetry.cpp): 65-sample sensor burst with plateau, drift, spike, and recovery (`130 B -> 37 B`, `3.51x`).
-- [`examples/edge_cases_and_safety.cpp`](examples/edge_cases_and_safety.cpp): Empty input, single sample, 0-bit constant chunks (`34 B -> 8 B`), 17-bit expansion (`18 B -> 24 B`), frame validation, and truncation checks.
