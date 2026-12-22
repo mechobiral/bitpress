@@ -1,8 +1,6 @@
 # Bitpress Documentation
 
-Reference for [`bitpress.hpp`](bitpress.hpp) (`v0.1.0`).
-
-## Contents
+Reference for [`bitpress.hpp`](bitpress.hpp) — a single-header C++17 codec for lossless compression of `int16_t` arrays.
 
 1. [Overview](#overview)
 2. [Setup](#setup)
@@ -13,33 +11,27 @@ Reference for [`bitpress.hpp`](bitpress.hpp) (`v0.1.0`).
 7. [Edge Cases & Safety](#edge-cases--safety)
 8. [Portability](#portability)
 
----
-
 ## Overview
 
-Bitpress is a small header-only C++17 codec for lossless compression of `int16_t` arrays:
+Bitpress compresses `int16_t` streams in three steps:
 
-1. **Anchor + delta coding:** Stores `input[0]` directly, then computes each next value as `int32_t delta = input[i] - input[i - 1]`. Using `int32_t` avoids overflow across the full `int16_t` range (`-32768` to `32767`).
-2. **ZigZag encoding:** Turns signed deltas into unsigned numbers so small negative and positive deltas stay small (`0 -> 0`, `-1 -> 1`, `1 -> 2`, `-2 -> 3`, `2 -> 4`, ...).
-3. **Chunked bit-packing:** Splits deltas into chunks of `BITPRESS_CHUNK_SIZE` (default `8`). Each chunk starts with a 1-byte `max_bit_width`, followed by every delta in that chunk packed MSB-first at that exact bit width.
+1. **Delta coding:** Stores `input[0]` directly as an anchor, then each subsequent delta as `int32_t(input[i]) - input[i - 1]` to avoid overflow across `-32768..32767`.
+2. **ZigZag encoding:** Maps signed deltas to unsigned integers (`0 -> 0`, `-1 -> 1`, `1 -> 2`, `-2 -> 3`, `2 -> 4`, ...) so small negative deltas don't need leading sign bits.
+3. **Chunked bit-packing:** Groups deltas into chunks of `BITPRESS_CHUNK_SIZE` (default `8`), writes the chunk's `max_bit_width` in `1` byte, and packs each delta MSB-first using exactly that many bits.
 
-It only includes `<cstddef>` and `<cstdint>`, does no heap allocation, and uses a small stack array (`uint32_t temp_chunk[BITPRESS_CHUNK_SIZE]`) while encoding.
-
----
+Dependencies are `<cstddef>` and `<cstdint>` only, with no heap allocation (uses `uint32_t temp_chunk[BITPRESS_CHUNK_SIZE]` on the stack during `encode`).
 
 ## Setup
 
-Copy [`bitpress.hpp`](bitpress.hpp) into your project (or include path) and compile with C++17:
+Drop [`bitpress.hpp`](bitpress.hpp) into your project (or include path) and compile with C++17:
 
 ```bash
 c++ -std=c++17 -O2 main.cpp -o app
 ```
 
----
-
 ## API
 
-Everything except the chunk-size macro is inside `namespace Bitpress`.
+All functions live in `namespace Bitpress`.
 
 ### `BITPRESS_CHUNK_SIZE`
 
@@ -49,19 +41,30 @@ Everything except the chunk-size macro is inside `namespace Bitpress`.
 #endif
 ```
 
-Maximum number of deltas per chunk. You can override it before including the header or with `-DBITPRESS_CHUNK_SIZE=<N>`.
+Maximum number of deltas per chunk (must be `>= 1`). Override before including `bitpress.hpp` or via `-DBITPRESS_CHUNK_SIZE=<N>`. Because this value is **not** stored in the frame header, encoder and decoder must be compiled with the same value.
 
-Note that the chunk size is **not** written into the encoded stream header, so encoder and decoder must be compiled with the same `BITPRESS_CHUNK_SIZE`.
+### Codec Functions
+
+```cpp
+inline size_t encode(const int16_t* input, size_t input_size, uint8_t* output);
+inline size_t decode(const uint8_t* input, size_t input_size, int16_t* output);
+```
+
+- **`encode`**
+  - Writes the compressed frame into caller-owned `output` (see [Buffer Sizing](#buffer-sizing)).
+  - `input_size` must fit in `uint32_t`.
+  - Returns bytes written, or `0` if `input_size == 0` (nothing written).
+- **`decode`**
+  - Reads up to `input_size` bytes from `input` into caller-owned `output` (must fit the declared sample count in bytes `0..3`).
+  - Returns decoded sample count, or `0` if `input_size < 6`, the stored count is `0`, or chunk data is truncated.
 
 ### Helpers
 
-#### `Bitpress::zigzag_encode`
-
-```cpp
-inline uint32_t zigzag_encode(int32_t n);
-```
-
-Implemented as `(n << 1) ^ (n >> 31)`. Maps signed integers to unsigned integers:
+| Signature | Behavior |
+| :--- | :--- |
+| `inline uint32_t zigzag_encode(int32_t n)` | `(n << 1) ^ (n >> 31)` — signed to unsigned |
+| `inline int32_t zigzag_decode(uint32_t n)` | `(n >> 1) ^ (-(n & 1))` — unsigned to signed |
+| `inline uint8_t bit_width(uint32_t n)` | `0` for `0`, otherwise minimum bits (`1..32`) |
 
 | `n` | `zigzag_encode(n)` | Bits |
 | ---: | ---: | ---: |
@@ -73,120 +76,58 @@ Implemented as `(n << 1) ^ (n >> 31)`. Maps signed integers to unsigned integers
 | `-65535` | `131069` (`0x1FFFD`) | `17` |
 | `65535` | `131070` (`0x1FFFE`) | `17` |
 
-#### `Bitpress::zigzag_decode`
-
-```cpp
-inline int32_t zigzag_decode(uint32_t n);
-```
-
-Implemented as `(n >> 1) ^ (-(n & 1))`. Reverses `zigzag_encode`.
-
-#### `Bitpress::bit_width`
-
-```cpp
-inline uint8_t bit_width(uint32_t n);
-```
-
-Returns `0` for `0`, otherwise the minimum number of bits needed to store `n` (`1..32`). Uses `32 - __builtin_clz(n)` on GCC/Clang and a simple right-shift loop on other compilers.
-
-### Codec Functions
-
-#### `Bitpress::encode`
-
-```cpp
-inline size_t encode(const int16_t* input, size_t input_size, uint8_t* output);
-```
-
-- `input`: Source array of `int16_t` samples.
-- `input_size`: Number of samples (stored in a 4-byte field, so must fit in `uint32_t`).
-- `output`: Destination buffer owned by the caller (must be large enough—see [Buffer Sizing](#buffer-sizing)).
-- **Returns:** Number of bytes written to `output`, or `0` if `input_size == 0` (nothing is written).
-
-#### `Bitpress::decode`
-
-```cpp
-inline size_t decode(const uint8_t* input, size_t input_size, int16_t* output);
-```
-
-- `input`: Encoded byte buffer.
-- `input_size`: Number of bytes available in `input`.
-- `output`: Destination `int16_t` array owned by the caller (must fit the sample count stored in bytes `0..3`).
-- **Returns:** Number of decoded samples, or `0` if `input_size < 6`, the stored count is `0`, a chunk header is missing, or chunk data is truncated.
-
----
-
 ## Wire Format
 
-There are no magic bytes or checksums. All multi-byte fields are big-endian.
+No magic bytes or checksums. All multi-byte fields are big-endian; packed deltas are MSB-first.
 
 ```text
 Bytes 0..3 : sample count (uint32_t, big-endian)
 Bytes 4..5 : anchor = input[0] (2 bytes, big-endian)
-Bytes 6..  : chunks of up to BITPRESS_CHUNK_SIZE deltas
+Bytes 6..  : ceil((sample_count - 1) / BITPRESS_CHUNK_SIZE) chunks
 ```
 
-- If `sample_count == 1`, there are no chunks and the output is just `6` bytes.
-- Otherwise, there are `ceil((sample_count - 1) / BITPRESS_CHUNK_SIZE)` chunks. The last chunk may have fewer than `BITPRESS_CHUNK_SIZE` deltas.
-- Deltas continue across chunk boundaries: the first delta of each chunk is relative to the last sample of the previous chunk (or `anchor` for chunk 0).
-
-Each chunk looks like:
+Each chunk contains `k` deltas (`1 <= k <= BITPRESS_CHUNK_SIZE`):
 
 ```text
 Byte 0     : max_bit_width (w, uint8_t)
 Bytes 1..P : k deltas packed MSB-first at w bits each, P = ceil(k * w / 8)
 ```
 
-- If `w == 0`, no payload bytes are written—only the `0x00` width byte.
-- If `k * w` is not a multiple of 8, the leftover low bits in the last byte are zero-padded. The decoder resets its bit buffer at the start of every chunk, so padding is ignored automatically.
-
----
+- If `sample_count == 1`, there are no chunks (`6` bytes total).
+- Deltas cross chunk boundaries: a chunk's first delta is relative to the previous chunk's last sample (or `anchor` for chunk 0).
+- If `w == 0`, only the `0x00` width byte is written.
+- Unused low bits in the last byte of a chunk are zero-padded and ignored on decode.
 
 ## Walkthrough Example
 
 Input: `{100, 86, 0, 101}` (`4` samples, `8` raw bytes).
 
-1. **Header (`6` bytes):**
-   - Count `4`: `00 00 00 04`
-   - Anchor `100`: `00 64`
-2. **Chunk 0 (`3` deltas):**
+- **Header (`6` bytes):** count `4` (`00 00 00 04`), anchor `100` (`00 64`).
+- **Chunk 0 (`3` deltas, `max_bit_width = 8`):**
 
-   | Step | Change | Delta | ZigZag | Bits | Binary | Hex |
-   | ---: | :--- | ---: | ---: | ---: | :--- | :--- |
-   | `0` | `100 -> 86` | `-14` | `27` | `5` | `00011011` | `1B` |
-   | `1` | `86 -> 0` | `-86` | `171` | `8` | `10101011` | `AB` |
-   | `2` | `0 -> 101` | `101` | `202` | `8` | `11001010` | `CA` |
+  | Step | Transition | Delta | ZigZag | Bits | Hex |
+  | ---: | :--- | ---: | ---: | ---: | :--- |
+  | `0` | `100 -> 86` | `-14` | `27` | `5` | `1B` |
+  | `1` | `86 -> 0` | `-86` | `171` | `8` | `AB` |
+  | `2` | `0 -> 101` | `101` | `202` | `8` | `CA` |
 
-   - `max_bit_width = 8` (`08`)
-   - Payload: `1B AB CA`
-3. **Output (`10` bytes):**
+- **Output (`10` bytes):** `00 00 00 04  00 64  08  1B AB CA`
 
-```text
-00 00 00 04  00 64  08  1B AB CA
-   count     anchor  w   payload
-```
-
-For only 4 samples with big jumps, the 6-byte header + 1-byte chunk width make the output 2 bytes bigger than raw. With longer, smoother streams, it shrinks noticeably.
-
----
+Very short streams with large jumps expand because of the 6-byte header and 1-byte chunk width; longer, smoother streams compress significantly.
 
 ## Buffer Sizing
 
-The largest possible difference between two `int16_t` values is `32767 - (-32768) = 65535`. ZigZag maps `65535` to `131070` (`0x1FFFE`), which takes **`17` bits**.
+The maximum `int16_t` delta is `±65535`, which ZigZag encodes to at most `131070` (`17` bits).
 
-With `C = BITPRESS_CHUNK_SIZE` (default `8`), `D = N - 1` deltas, `F = D / C` full chunks, and `R = D % C` remaining deltas (`N > 0`):
+For `N == 0`, `encode` writes `0` bytes. For `N > 0`, let `C = BITPRESS_CHUNK_SIZE`, `D = N - 1`, `F = D / C`, and `R = D % C`:
 
-- **Exact worst case:**
-  - Full chunk max bytes: `1 + (C * 17 + 7) / 8` (`18` bytes when `C = 8`)
-  - Partial chunk max bytes (if `R > 0`): `1 + (R * 17 + 7) / 8`
-  - Total: `6 + F * full_chunk_max + rem_chunk_max`
-- **Simple safe upper bound (for `C = 8`):**
-  - `6 + ((N - 1 + 7) / 8) * 18` bytes
-- **Best case (all values equal, `w == 0`):**
-  - `6 + ((N - 1 + C - 1) / C)` bytes
+- **Exact worst case:** `6 + F * (1 + (C * 17 + 7) / 8) + (R ? 1 + (R * 17 + 7) / 8 : 0)`
+- **Simple upper bound (`C = 8`):** `6 + ((N - 1 + 7) / 8) * 18`
+- **Best case (`w == 0`):** `6 + (N - 1 + C - 1) / C`
 
-### Size of a Full 8-Sample Chunk (Raw = `16` bytes)
+### Full 8-Sample Chunk Size (Raw = `16` bytes)
 
-| `max_bit_width` | Delta Range | Chunk Size | Difference |
+| `w` (bits) | Delta Range | Chunk Size | vs Raw |
 | ---: | :--- | ---: | :--- |
 | `0` | `0` | `1` B | `-15` B (`93.8%` saved) |
 | `1` | `-1..0` | `2` B | `-14` B (`87.5%` saved) |
@@ -198,62 +139,52 @@ With `C = BITPRESS_CHUNK_SIZE` (default `8`), `D = N - 1` deltas, `F = D / C` fu
 | `14` | `-8192..8191` | `15` B | `-1` B (`6.3%` saved) |
 | `15` | `-16384..16383` | `16` B | `0` B (break-even) |
 | `16` | `-32768..32767` | `17` B | `+1` B (larger) |
-| `17` | `-65535..65535` | `18` B | `+2` B (larger) |
+| `17` | `-65535..65535`\* | `18` B | `+2` B (larger) |
 
----
+\* Reachable range for `int16_t` deltas (17-bit ZigZag itself spans `-65536..65535`).
 
 ## Edge Cases & Safety
 
-- **No null checks or output capacity checks:** Callers must pass valid pointers and buffers large enough for `encode` and `decode`.
-- **Partial writes on error:** If `decode` hits truncation partway through and returns `0`, earlier slots in `output` may already be written. Ignore `output` when `decode` returns `0`.
-- **Untrusted input:** `decode` does not reject `max_bit_width > 32`, where `1U << max_bit_width` is undefined behavior. Before decoding untrusted bytes, check the header count, confirm every chunk has `width <= 17`, and verify the byte length matches:
+- **No null or capacity checks:** Callers must pass valid pointers and sufficiently sized output buffers.
+- **Partial writes on error:** If `decode` fails mid-stream and returns `0`, earlier elements of `output` may already be overwritten; discard `output` on failure.
+- **Trailing bytes:** `decode` stops after reading `sample_count` samples and ignores any remaining bytes.
+- **Count truncation:** `encode` writes only the low 32 bits of `input_size`. Passing more than `UINT32_MAX` samples silently corrupts the frame header.
+- **Untrusted input:** `decode` does not validate `max_bit_width`; values `> 32` trigger undefined behavior (`1U << max_bit_width`). Validate framing, bit widths (`<= 17`), and exact length before calling `decode`:
 
-  ```cpp
-  bool peek_sample_count(const uint8_t* data, std::size_t size, uint32_t& out_count) {
-    if (data == nullptr || size < 6) {
-      return false;
-    }
-    out_count = (static_cast<uint32_t>(data[0]) << 24) |
-                (static_cast<uint32_t>(data[1]) << 16) |
-                (static_cast<uint32_t>(data[2]) << 8) |
-                static_cast<uint32_t>(data[3]);
-    return out_count > 0;
+```cpp
+bool peek_sample_count(const uint8_t* data, std::size_t size, uint32_t& out_count) {
+  if (data == nullptr || size < 6) return false;
+  out_count = (static_cast<uint32_t>(data[0]) << 24) |
+              (static_cast<uint32_t>(data[1]) << 16) |
+              (static_cast<uint32_t>(data[2]) << 8) |
+              static_cast<uint32_t>(data[3]);
+  return out_count > 0;
+}
+
+bool validate_frame(const uint8_t* data, std::size_t size, std::size_t max_samples) {
+  uint32_t count = 0;
+  if (!peek_sample_count(data, size, count) || count > max_samples) return false;
+
+  std::size_t pos = 6;
+  std::size_t remaining = count - 1;
+  while (remaining > 0) {
+    if (pos >= size) return false;
+    const uint8_t width = data[pos++];
+    if (width > 17) return false;
+    const std::size_t chunk_samples =
+        (remaining < BITPRESS_CHUNK_SIZE) ? remaining : BITPRESS_CHUNK_SIZE;
+    const std::size_t payload_bytes =
+        (chunk_samples * static_cast<std::size_t>(width) + 7) / 8;
+    if (payload_bytes > size - pos) return false;
+    pos += payload_bytes;
+    remaining -= chunk_samples;
   }
-
-  bool validate_frame(const uint8_t* data, std::size_t size, std::size_t max_samples) {
-    uint32_t count = 0;
-    if (!peek_sample_count(data, size, count) || count > max_samples) {
-      return false;
-    }
-    std::size_t pos = 6;
-    for (std::size_t i = 1; i < count; i += BITPRESS_CHUNK_SIZE) {
-      if (pos >= size) {
-        return false;
-      }
-      const uint8_t width = data[pos++];
-      if (width > 17) {
-        return false;
-      }
-      const std::size_t chunk_samples =
-          (i + BITPRESS_CHUNK_SIZE <= count) ? BITPRESS_CHUNK_SIZE : (count - i);
-      const std::size_t payload_bytes =
-          (chunk_samples * static_cast<std::size_t>(width) + 7) / 8;
-      if (payload_bytes > size - pos) {
-        return false;
-      }
-      pos += payload_bytes;
-    }
-    return pos == size;
-  }
-  ```
-- **Trailing bytes:** `decode` stops once `sample_count` samples are read and ignores any extra bytes after that.
-- **Count truncation:** `encode` only stores the lower 32 bits of `input_size`.
-
----
+  return pos == size;
+}
+```
 
 ## Portability
 
-- **`bit_width`:** Uses `__builtin_clz` on GCC and Clang, with a plain shift-loop fallback on other compilers (e.g. MSVC).
-- **Signed shift in `zigzag_encode`:** Relies on arithmetic right shift for `n >> 31`, which is standard on GCC, Clang, and MSVC. Note also that `n << 1` on a negative `int32_t` is technically UB in C++17 (though GCC/Clang/MSVC handle it as two's-complement shift).
-- **Endianness:** Reads and writes bytes with explicit shifts, so the encoded format doesn't depend on host endianness.
-- **Header comment:** Line 53 has a minor typo in the closing `#endif` comment (`__GNUCC__`); it does not affect compilation.
+- **`bit_width`:** Uses `__builtin_clz` on GCC/Clang and a right-shift loop elsewhere (e.g., MSVC).
+- **Endianness:** Explicit byte shifts keep the wire format independent of host endianness.
+- **Two's-complement shift assumptions:** `zigzag_encode` uses `(n << 1) ^ (n >> 31)` and `decode` uses `input[in_idx++] << 24`. Technically UB in C++17 when shifting into/out of a signed `int`/`int32_t` sign bit (e.g., negative `n`, or `sample_count >= 0x80000000`), though handled identically as two's-complement shifts on GCC, Clang, and MSVC.

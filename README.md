@@ -1,11 +1,6 @@
 # Bitpress
 
-Header-only C++17 library for lossless compression of `int16_t` arrays using delta encoding, ZigZag encoding, and chunked bit-packing.
-
-- **Single header:** [`bitpress.hpp`](bitpress.hpp) (uses only `<cstddef>` and `<cstdint>`)
-- **No heap allocation:** Uses only small stack variables and caller-owned buffers
-- **Simple format:** Big-endian header, MSB-first bit-packed chunks (default `8` deltas per chunk)
-- **License:** MIT
+Bitpress is a header-only C++17 library for lossless compression of `int16_t` arrays using delta encoding, ZigZag encoding, and chunked bit-packing.
 
 See [`DOCUMENTATION.md`](DOCUMENTATION.md) for the API reference, byte layout, buffer sizing, and usage notes.
 
@@ -13,9 +8,11 @@ See [`DOCUMENTATION.md`](DOCUMENTATION.md) for the API reference, byte layout, b
 
 Sensor data and other `int16_t` streams usually change slowly from one sample to the next, so raw 16-bit values waste a lot of bits. Bitpress compresses them in three steps:
 
-1. **Delta coding:** Store the first value as-is (anchor), then store each next value as `current - previous`.
-2. **ZigZag encoding:** Map signed deltas (`0, -1, 1, -2, 2, ...`) to small unsigned values (`0, 1, 2, 3, 4, ...`).
-3. **Chunked bit-packing:** Group deltas into chunks of `BITPRESS_CHUNK_SIZE` (default `8`), save the chunk's max bit width in `1` byte, and pack each delta in that chunk using only that many bits. A sudden spike only widens its own chunk.
+1. **Delta coding:** Store each value as the difference (delta) from its previous value (except the first value).
+
+2. **ZigZag encoding:** Map signed deltas (`0, -1, 1, -2, 2, ...`) to small unsigned values (`0, 1, 2, 3, 4, ...`) to avoid leading sign bits on small negative numbers.
+
+3. **Chunked bit-packing:** Group deltas into chunks of fixed length, save the chunk's max bit width in `1` byte, and pack each delta in that chunk using only that many bits. A sudden spike only affects its own chunk.
 
 ## Quick Start
 
@@ -44,25 +41,13 @@ int main() {
 
 ### Usage
 
-Drop [`bitpress.hpp`](bitpress.hpp) into your project, `#include "bitpress.hpp"`, and compile with C++17:
+Drop [`bitpress.hpp`](bitpress.hpp) into your project and compile with C++17:
 
 ```bash
 c++ -std=c++17 -O2 main.cpp -o app
 ```
 
 To override the chunk size (default `8`), define `BITPRESS_CHUNK_SIZE` before including the header or pass `-DBITPRESS_CHUNK_SIZE=16`. Encoder and decoder must use the same chunk size.
-
-## Wire Format
-
-Multi-byte values are big-endian. Packed deltas inside each chunk are MSB-first.
-
-| Field | Size | Notes |
-| :--- | :--- | :--- |
-| Sample count | `4` bytes | Number of `int16_t` samples (`uint32_t`, big-endian) |
-| Anchor | `2` bytes | First sample `input[0]` (big-endian) |
-| Chunk | `1 + ceil(k * w / 8)` bytes | `1`-byte max bit width `w`, then `k` deltas packed at `w` bits each (last byte zero-padded) |
-
-If all deltas in a chunk are `0` (`w == 0`), the chunk is just that single `0x00` byte.
 
 ## Good to Know
 
@@ -72,12 +57,6 @@ If all deltas in a chunk are `0` (`w == 0`), the chunk is just that single `0x00
 - **Sample limit:** Count is stored in 4 bytes (`uint32_t`).
 - **Type:** Only supports `int16_t` arrays.
 
-## Project Layout
+## License
 
-```text
-bitpress/
-├── DOCUMENTATION.md
-├── LICENSE
-├── README.md
-└── bitpress.hpp
-```
+Bitpress is released under the [MIT License](LICENSE).

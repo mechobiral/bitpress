@@ -50,7 +50,7 @@ namespace Bitpress {
     return width;
   }
 
-#endif // defined(__GNUCC__) || defined(__clang__)
+#endif // defined(__GNUC__) || defined(__clang__)
 
 
 
